@@ -32,7 +32,6 @@ pub struct ApiCallResult {
 /// MCP 调用结果
 pub struct McpCallResult {
     pub response: reqwest::Response,
-    pub credential_id: u64,
 }
 
 /// 每个凭据的最大重试次数
@@ -279,12 +278,27 @@ impl KiroProvider {
     ///
     /// # Returns
     /// 返回原始的 HTTP Response，不做解析
+    #[allow(dead_code)]
     pub async fn call_api(
         &self,
         request_body: &str,
         user_id: Option<&str>,
     ) -> anyhow::Result<ApiCallResult> {
-        self.call_api_with_retry(request_body, false, user_id).await
+        self.call_api_with_retry(request_body, false, user_id, None)
+            .await
+    }
+
+    /// Sends a non-streaming request while softly preferring a credential with
+    /// an already-reusable prompt-cache prefix. Credential safety filters and
+    /// established user affinity remain authoritative.
+    pub async fn call_api_with_preferred_credential(
+        &self,
+        request_body: &str,
+        user_id: Option<&str>,
+        preferred_credential_id: Option<u64>,
+    ) -> anyhow::Result<ApiCallResult> {
+        self.call_api_with_retry(request_body, false, user_id, preferred_credential_id)
+            .await
     }
 
     /// 发送流式 API 请求
@@ -300,12 +314,25 @@ impl KiroProvider {
     ///
     /// # Returns
     /// 返回原始的 HTTP Response，调用方负责处理流式数据
+    #[allow(dead_code)]
     pub async fn call_api_stream(
         &self,
         request_body: &str,
         user_id: Option<&str>,
     ) -> anyhow::Result<ApiCallResult> {
-        self.call_api_with_retry(request_body, true, user_id).await
+        self.call_api_with_retry(request_body, true, user_id, None)
+            .await
+    }
+
+    /// Streaming counterpart of `call_api_with_preferred_credential`.
+    pub async fn call_api_stream_with_preferred_credential(
+        &self,
+        request_body: &str,
+        user_id: Option<&str>,
+        preferred_credential_id: Option<u64>,
+    ) -> anyhow::Result<ApiCallResult> {
+        self.call_api_with_retry(request_body, true, user_id, preferred_credential_id)
+            .await
     }
 
     /// 发送 MCP API 请求
@@ -411,10 +438,7 @@ impl KiroProvider {
                     endpoint = %endpoint_name,
                     "MCP 请求成功"
                 );
-                return Ok(McpCallResult {
-                    response,
-                    credential_id: ctx.id,
-                });
+                return Ok(McpCallResult { response });
             }
 
             // 失败响应
@@ -595,6 +619,7 @@ impl KiroProvider {
         request_body: &str,
         is_stream: bool,
         user_id: Option<&str>,
+        preferred_credential_id: Option<u64>,
     ) -> anyhow::Result<ApiCallResult> {
         let total_credentials = self.token_manager.total_count();
         let available = self.token_manager.available_count();
@@ -613,7 +638,11 @@ impl KiroProvider {
             // 获取调用上下文（绑定 index、credentials、token），支持用户亲和性
             let ctx = match self
                 .token_manager
-                .acquire_context_for_user_excluding(user_id, &failed_ids)
+                .acquire_context_for_user_excluding_with_preferred(
+                    user_id,
+                    &failed_ids,
+                    preferred_credential_id,
+                )
                 .await
             {
                 Ok(c) => c,

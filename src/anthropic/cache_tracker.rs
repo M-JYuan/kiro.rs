@@ -12,7 +12,7 @@ use super::types::{CacheControl, Message, MessagesRequest};
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
 const ONE_HOUR_CACHE_TTL: Duration = Duration::from_secs(3600);
-const PREFIX_LOOKBACK_LIMIT: usize = 10;
+const PREFIX_LOOKBACK_LIMIT: usize = 20;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CacheResult {
@@ -89,7 +89,11 @@ impl CacheTracker {
         let mut breakpoints = Vec::new();
         let mut cumulative_tokens = 0i32;
 
+        let max_ttl = self
+            .max_supported_ttl
+            .min(maximum_cache_ttl_for_model(&payload.model));
         let mut active_ttl: Option<Duration> = None;
+        let mut has_five_minute_breakpoint = false;
         let mut seen_breakpoints: std::collections::BTreeSet<usize> =
             std::collections::BTreeSet::new();
 
@@ -111,7 +115,17 @@ impl CacheTracker {
             });
 
             if let Some(ttl) = block.breakpoint_ttl {
-                let ttl = ttl.min(self.max_supported_ttl);
+                let ttl = ttl.min(max_ttl);
+                // Bedrock only accepts mixed TTLs when every 1h checkpoint
+                // precedes every 5m checkpoint. The Kiro wire cannot forward
+                // these controls, so record an invalid 5m -> 1h sequence
+                // conservatively as 5m instead of reporting fictional 1h use.
+                let ttl = if ttl == ONE_HOUR_CACHE_TTL && has_five_minute_breakpoint {
+                    DEFAULT_CACHE_TTL
+                } else {
+                    ttl
+                };
+                has_five_minute_breakpoint |= ttl == DEFAULT_CACHE_TTL;
                 active_ttl = Some(ttl);
                 if seen_breakpoints.insert(index) {
                     breakpoints.push(CacheBreakpoint {
@@ -153,7 +167,7 @@ impl CacheTracker {
         let mut entries = self.entries.lock();
         prune_expired(&mut entries.by_credential, now);
 
-        let Some(credential_entries) = entries.by_credential.get_mut(&credential_id) else {
+        let Some(credential_entries) = entries.by_credential.get(&credential_id) else {
             // 首次请求，需要创建缓存
             tracing::debug!(credential_id, "首次请求，无缓存条目");
             let (cache_5m, cache_1h) = compute_ttl_breakdown(profile, 0);
@@ -187,9 +201,8 @@ impl CacheTracker {
                 if entry.expires_at <= now {
                     continue;
                 }
-                // 不在命中时刷新 expires_at。Anthropic 真实 prompt cache TTL 从首次写入计算，
-                // 命中不延期；本地 expires_at 续命会让活动会话的 cache 在本地表里几乎不过期，
-                // 导致 cache_read 数字虚高、与上游真实命中率脱节。
+                // 查询阶段不能续期：此时尚未确认上游请求是否成功。成功后的 update()
+                // 会根据实际请求结果续期，和 Bedrock cache hit 的 TTL 语义保持一致。
                 matched_tokens = breakpoint.cumulative_tokens.min(profile.total_input_tokens);
                 break 'outer;
             }
@@ -228,11 +241,11 @@ impl CacheTracker {
 
             match credential_entries.get_mut(&block.prefix_fingerprint) {
                 Some(existing) => {
-                    // 不刷新 expires_at：Anthropic 真实 prompt cache TTL 从首次写入起算，
-                    // 重写已存在的 prefix 不会续 TTL（命中前到期就过期）。
-                    // 仅更新可单调增长的字段，TTL 完全保留旧值，与上游对齐。
+                    // 成功的 cache hit 会刷新 TTL。只有 handler 在确认上游业务响应后
+                    // 才会调用 update，因此不会因为预估命中或失败请求错误续期。
                     existing.token_count = existing.token_count.max(block.cumulative_tokens);
                     existing.ttl = existing.ttl.max(breakpoint.ttl);
+                    existing.expires_at = now + existing.ttl;
                 }
                 None => {
                     credential_entries.insert(
@@ -247,6 +260,45 @@ impl CacheTracker {
             }
         }
     }
+
+    /// 在不改变现有调度安全约束的前提下，找出拥有最长已缓存前缀的凭据。
+    ///
+    /// 这只是路由提示，不会续期，也不会绕过 MultiTokenManager 的 priority、
+    /// runtime-only、cooldown、RPM 或 retry exclude 过滤。
+    pub fn preferred_credential_id(&self, profile: &CacheProfile) -> Option<u64> {
+        let cacheable_breakpoints = profile.cacheable_breakpoints();
+        if cacheable_breakpoints.is_empty() {
+            return None;
+        }
+
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        prune_expired(&mut entries.by_credential, now);
+
+        entries
+            .by_credential
+            .iter()
+            .filter_map(|(&credential_id, credential_entries)| {
+                let matched_tokens = cacheable_breakpoints
+                    .iter()
+                    .rev()
+                    .take(PREFIX_LOOKBACK_LIMIT)
+                    .find_map(|breakpoint| {
+                        let candidate = &profile.blocks[breakpoint.block_index];
+                        credential_entries
+                            .get(&candidate.prefix_fingerprint)
+                            .filter(|entry| entry.expires_at > now)
+                            .map(|_| breakpoint.cumulative_tokens.min(profile.total_input_tokens))
+                    })
+                    .unwrap_or(0);
+
+                (matched_tokens > 0).then_some((credential_id, matched_tokens))
+            })
+            .max_by_key(|(credential_id, matched_tokens)| {
+                (*matched_tokens, std::cmp::Reverse(*credential_id))
+            })
+            .map(|(credential_id, _)| credential_id)
+    }
 }
 
 /// 计算不同 TTL 的缓存创建 token 数
@@ -255,21 +307,30 @@ fn compute_ttl_breakdown(profile: &CacheProfile, matched_tokens: i32) -> (i32, i
         return (0, 0);
     };
 
-    let new_tokens = last_breakpoint
+    let cache_end = last_breakpoint
         .cumulative_tokens
-        .min(profile.total_input_tokens)
-        .saturating_sub(matched_tokens)
-        .max(0);
+        .min(profile.total_input_tokens);
+    let matched_tokens = matched_tokens.min(cache_end).max(0);
+    let mut previous_end = 0;
+    let mut cache_5m = 0i32;
+    let mut cache_1h = 0i32;
 
-    if new_tokens == 0 {
-        return (0, 0);
+    for breakpoint in profile.cacheable_breakpoints() {
+        let segment_end = breakpoint.cumulative_tokens.min(cache_end);
+        let segment_start = previous_end.min(segment_end);
+        let created_tokens = segment_end
+            .saturating_sub(segment_start.max(matched_tokens))
+            .max(0);
+
+        if breakpoint.ttl == ONE_HOUR_CACHE_TTL {
+            cache_1h = cache_1h.saturating_add(created_tokens);
+        } else {
+            cache_5m = cache_5m.saturating_add(created_tokens);
+        }
+        previous_end = segment_end;
     }
 
-    if last_breakpoint.ttl == ONE_HOUR_CACHE_TTL {
-        (0, new_tokens)
-    } else {
-        (new_tokens, 0)
-    }
+    (cache_5m, cache_1h)
 }
 
 impl CacheProfile {
@@ -493,15 +554,41 @@ fn strip_cache_control(value: &mut serde_json::Value) {
 }
 
 fn minimum_cacheable_tokens_for_model(model: &str) -> i32 {
-    let model_lower = model.to_lowercase();
+    let model_lower = cache_capability_model(model);
 
-    if model_lower.contains("opus") {
+    if model_lower.contains("opus")
+        || ((model_lower.contains("sonnet") || model_lower.contains("haiku"))
+            && (model_lower.contains("4-5") || model_lower.contains("4.5")))
+    {
         4096
     } else if model_lower.contains("haiku-3") || model_lower.contains("haiku_3") {
         2048
     } else {
         1024
     }
+}
+
+/// The Kiro endpoint does not expose a cache-control field of its own. Keep the
+/// local accounting conservative and only attribute 1h cache creation to models
+/// whose current Bedrock capability table supports it.
+fn maximum_cache_ttl_for_model(model: &str) -> Duration {
+    let model_lower = cache_capability_model(model);
+    let supports_one_hour = (model_lower.contains("sonnet")
+        || model_lower.contains("opus")
+        || model_lower.contains("haiku"))
+        && (model_lower.contains("4-5") || model_lower.contains("4.5"));
+
+    if supports_one_hour {
+        ONE_HOUR_CACHE_TTL
+    } else {
+        DEFAULT_CACHE_TTL
+    }
+}
+
+/// Cache capabilities must follow the model ID sent to Kiro, not only the
+/// caller's Anthropic alias (for example `claude-sonnet-4` maps to 4.5).
+fn cache_capability_model(model: &str) -> String {
+    super::converter::map_model(model).unwrap_or_else(|| model.to_lowercase())
 }
 
 fn prune_expired(entries: &mut HashMap<u64, HashMap<[u8; 32], CacheEntry>>, now: Instant) {
@@ -810,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn prefix_lookback_limits_to_recent_ten_breakpoints() {
+    fn prefix_lookback_covers_recent_twenty_breakpoints() {
         let tracker = CacheTracker::new(Duration::from_secs(3600));
         let mut messages = Vec::new();
         for i in 0..12 {
@@ -876,18 +963,19 @@ mod tests {
 
     #[test]
     fn ttl_is_inherited_for_derived_message_breakpoints() {
-        let req = build_request(vec![
+        let mut req = build_request(vec![
             msg(
                 "user",
                 serde_json::json!([{
                     "type": "text",
-                    "text": long_cacheable_text(),
+                    "text": long_cacheable_text().repeat(5),
                     "cache_control": { "type": "ephemeral", "ttl": "1h" }
                 }]),
             ),
             msg("assistant", serde_json::json!("R1")),
             msg("user", serde_json::json!("R2")),
         ]);
+        req.model = "claude-sonnet-4-5-20250929".to_string();
         let tracker = CacheTracker::new(Duration::from_secs(3600));
         let profile = tracker.build_profile(&req, estimate_input_tokens(&req));
         let breakpoints = profile.cacheable_breakpoints();
@@ -897,6 +985,96 @@ mod tests {
                 .iter()
                 .all(|bp| bp.ttl == Duration::from_secs(3600))
         );
+    }
+
+    #[test]
+    fn unsupported_model_caps_one_hour_ttl_to_five_minutes() {
+        let req = build_request(vec![msg(
+            "user",
+            serde_json::json!([{
+                "type": "text",
+                "text": long_cacheable_text().repeat(5),
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }]),
+        )]);
+        let tracker = CacheTracker::new(Duration::from_secs(3600));
+        let profile = tracker.build_profile(&req, estimate_input_tokens(&req));
+
+        assert!(
+            profile
+                .cacheable_breakpoints()
+                .iter()
+                .all(|bp| bp.ttl == DEFAULT_CACHE_TTL)
+        );
+    }
+
+    #[test]
+    fn cache_minimum_follows_kiro_model_alias_mapping() {
+        let mut req = build_request(vec![msg(
+            "user",
+            serde_json::json!([{
+                "type": "text",
+                "text": long_cacheable_text().repeat(2),
+                "cache_control": { "type": "ephemeral" }
+            }]),
+        )]);
+        req.model = "claude-sonnet-4".to_string();
+        let tracker = CacheTracker::new(Duration::from_secs(300));
+        let profile = tracker.build_profile(&req, estimate_input_tokens(&req));
+
+        // The raw alias is sent as Kiro Sonnet 4.5, whose minimum is 4096.
+        assert!(profile.cacheable_breakpoints().is_empty());
+    }
+
+    #[test]
+    fn invalid_mixed_ttl_order_is_accounted_as_five_minutes() {
+        let mut req = build_request(vec![msg(
+            "user",
+            serde_json::json!([
+                {
+                    "type": "text",
+                    "text": long_cacheable_text().repeat(5),
+                    "cache_control": { "type": "ephemeral" }
+                },
+                {
+                    "type": "text",
+                    "text": long_cacheable_text().repeat(5),
+                    "cache_control": { "type": "ephemeral", "ttl": "1h" }
+                }
+            ]),
+        )]);
+        req.model = "claude-sonnet-4-5".to_string();
+        let tracker = CacheTracker::new(Duration::from_secs(3600));
+        let profile = tracker.build_profile(&req, estimate_input_tokens(&req));
+
+        assert!(
+            profile
+                .cacheable_breakpoints()
+                .iter()
+                .all(|bp| bp.ttl == DEFAULT_CACHE_TTL)
+        );
+    }
+
+    #[test]
+    fn preferred_credential_has_longest_live_prefix() {
+        let tracker = CacheTracker::new(Duration::from_secs(300));
+        let long = long_cacheable_text();
+
+        let first_request = build_request(vec![msg("user", cache_text(&long))]);
+        let first_profile =
+            tracker.build_profile(&first_request, estimate_input_tokens(&first_request));
+        tracker.update(1, &first_profile);
+
+        let extended_request = build_request(vec![
+            msg("user", cache_text(&long)),
+            msg("assistant", serde_json::json!(medium_turn_text("R1"))),
+            msg("user", serde_json::json!(medium_turn_text("R2"))),
+        ]);
+        let extended_profile =
+            tracker.build_profile(&extended_request, estimate_input_tokens(&extended_request));
+        tracker.update(2, &extended_profile);
+
+        assert_eq!(tracker.preferred_credential_id(&extended_profile), Some(2));
     }
 
     #[test]

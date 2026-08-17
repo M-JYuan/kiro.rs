@@ -58,6 +58,7 @@ struct StreamRequestContext<'a> {
     thinking_enabled: bool,
     tool_name_map: std::collections::HashMap<String, String>,
     user_id: Option<&'a str>,
+    preferred_credential_id: Option<u64>,
 }
 
 struct NonStreamRequestContext<'a> {
@@ -68,6 +69,19 @@ struct NonStreamRequestContext<'a> {
     user_id: Option<&'a str>,
     cache_tracker: Option<&'a std::sync::Arc<crate::anthropic::cache_tracker::CacheTracker>>,
     cache_profile: Option<&'a crate::anthropic::cache_tracker::CacheProfile>,
+    preferred_credential_id: Option<u64>,
+}
+
+struct PendingCacheUpdate {
+    tracker: std::sync::Arc<crate::anthropic::cache_tracker::CacheTracker>,
+    credential_id: u64,
+    profile: crate::anthropic::cache_tracker::CacheProfile,
+}
+
+impl PendingCacheUpdate {
+    fn commit(self) {
+        self.tracker.update(self.credential_id, &self.profile);
+    }
 }
 
 fn build_cache_profile(
@@ -105,6 +119,16 @@ fn resolved_cache_usage(
     profile: &crate::anthropic::cache_tracker::CacheProfile,
 ) -> CacheUsageContext {
     compute_cache_usage(cache_tracker, credential_id, profile)
+}
+
+/// A successful HTTP status alone does not prove that the upstream model
+/// processed the request. Only these business events are sufficient to update
+/// our local prefix index.
+fn is_cache_commit_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::AssistantResponse(_) | Event::ReasoningContent(_) | Event::ToolUse(_)
+    )
 }
 
 fn inject_cache_usage_fields(usage: &mut serde_json::Value, cache_context: CacheUsageContext) {
@@ -1021,27 +1045,10 @@ pub async fn post_messages(
     };
 
     // 检查是否为纯 WebSearch 请求（仅 web_search 单工具 / tool_choice 强制 / 前缀匹配）
-    let websearch_cache_profile = prompt_cache.accounting_enabled.then(|| {
-        build_cache_profile(
-            prompt_cache.tracker.as_ref(),
-            &payload,
-            estimated_input_tokens,
-        )
-    });
     if websearch::should_handle_websearch_request(&payload) {
         tracing::info!("检测到纯 WebSearch 请求，路由到本地 WebSearch 处理");
-        return websearch::handle_websearch_request(
-            provider,
-            &payload,
-            if prompt_cache.accounting_enabled {
-                Some(&prompt_cache.tracker)
-            } else {
-                None
-            },
-            websearch_cache_profile.as_ref(),
-            estimated_input_tokens,
-        )
-        .await;
+        return websearch::handle_websearch_request(provider, &payload, estimated_input_tokens)
+            .await;
     }
 
     // 混合工具场景：剔除 web_search 后转发上游
@@ -1067,6 +1074,9 @@ pub async fn post_messages(
         .as_ref()
         .map(|profile| provisional_cache_usage(prompt_cache.tracker.as_ref(), profile))
         .unwrap_or_default();
+    let preferred_credential_id = cache_profile
+        .as_ref()
+        .and_then(|profile| prompt_cache.tracker.preferred_credential_id(profile));
 
     tracing::info!(
         provisional_cache_creation_input_tokens =
@@ -1074,6 +1084,7 @@ pub async fn post_messages(
         provisional_cache_read_input_tokens = provisional_cache_context.cache_read_input_tokens,
         cache_accounting_enabled = prompt_cache.accounting_enabled,
         prompt_cache_ttl_seconds = prompt_cache.ttl_seconds,
+        preferred_credential_id = ?preferred_credential_id,
         "Computed provisional cache usage for /v1/messages"
     );
 
@@ -1235,6 +1246,7 @@ pub async fn post_messages(
             thinking_enabled,
             tool_name_map: tool_name_map.clone(),
             user_id: user_id.as_deref(),
+            preferred_credential_id,
         };
         handle_stream_request(provider, stream_request).await
     } else {
@@ -1249,6 +1261,7 @@ pub async fn post_messages(
                 .accounting_enabled
                 .then_some(&prompt_cache.tracker),
             cache_profile: cache_profile.as_ref(),
+            preferred_credential_id,
         };
         handle_non_stream_request(provider, non_stream_request).await
     }
@@ -1259,27 +1272,38 @@ async fn handle_stream_request(
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let api_result = match provider
-        .call_api_stream(context.request_body, context.user_id)
+        .call_api_stream_with_preferred_credential(
+            context.request_body,
+            context.user_id,
+            context.preferred_credential_id,
+        )
         .await
     {
         Ok(resp) => resp,
         Err(e) => return map_kiro_provider_error_to_response(context.request_body, e),
     };
 
-    let final_cache_context = match (context.cache_tracker, context.cache_profile) {
-        (Some(tracker), Some(profile)) => {
-            let resolved = resolved_cache_usage(tracker, api_result.credential_id, profile);
-            tracing::info!(
-                credential_id = api_result.credential_id,
-                final_cache_creation_input_tokens = resolved.cache_creation_input_tokens,
-                final_cache_read_input_tokens = resolved.cache_read_input_tokens,
-                "Resolved cache usage for stream request"
-            );
-            tracker.update(api_result.credential_id, profile);
-            Some(resolved)
-        }
-        _ => None,
-    };
+    let (final_cache_context, pending_cache_update) =
+        match (context.cache_tracker, context.cache_profile) {
+            (Some(tracker), Some(profile)) => {
+                let resolved = resolved_cache_usage(tracker, api_result.credential_id, profile);
+                tracing::info!(
+                    credential_id = api_result.credential_id,
+                    final_cache_creation_input_tokens = resolved.cache_creation_input_tokens,
+                    final_cache_read_input_tokens = resolved.cache_read_input_tokens,
+                    "Resolved cache usage for stream request"
+                );
+                (
+                    Some(resolved),
+                    Some(PendingCacheUpdate {
+                        tracker: std::sync::Arc::clone(tracker),
+                        credential_id: api_result.credential_id,
+                        profile: profile.clone(),
+                    }),
+                )
+            }
+            _ => (None, None),
+        };
     let final_cache_usage = final_cache_context.map(|ctx| CacheUsageBreakdown {
         cache_creation_input_tokens: ctx.cache_creation_input_tokens,
         cache_read_input_tokens: ctx.cache_read_input_tokens,
@@ -1300,7 +1324,12 @@ async fn handle_stream_request(
     let initial_events = ctx.generate_initial_events();
 
     // 创建 SSE 流
-    let stream = create_sse_stream(api_result.response, ctx, initial_events);
+    let stream = create_sse_stream(
+        api_result.response,
+        ctx,
+        initial_events,
+        pending_cache_update,
+    );
 
     // 返回 SSE 响应
     Response::builder()
@@ -1325,6 +1354,7 @@ fn create_sse_stream(
     response: reqwest::Response,
     ctx: StreamContext,
     initial_events: Vec<SseEvent>,
+    pending_cache_update: Option<PendingCacheUpdate>,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> {
     // 先发送初始事件
     let initial_stream = stream::iter(
@@ -1339,8 +1369,22 @@ fn create_sse_stream(
     let ping_interval = interval_at(Instant::now() + ping_period, ping_period);
 
     let processing_stream = stream::unfold(
-        (body_stream, ctx, EventStreamDecoder::new(), false, ping_interval),
-        |(mut body_stream, mut ctx, mut decoder, finished, mut ping_interval)| async move {
+        (
+            body_stream,
+            ctx,
+            EventStreamDecoder::new(),
+            false,
+            ping_interval,
+            pending_cache_update,
+        ),
+        |(
+            mut body_stream,
+            mut ctx,
+            mut decoder,
+            finished,
+            mut ping_interval,
+            mut pending_cache_update,
+        )| async move {
             if finished {
                 return None;
             }
@@ -1361,6 +1405,12 @@ fn create_sse_stream(
                                 match result {
                                     Ok(frame) => {
                                         if let Ok(event) = Event::from_frame(frame) {
+                                            if is_cache_commit_event(&event)
+                                                && let Some(cache_update) = pending_cache_update.take()
+                                            {
+                                                cache_update.commit();
+                                                tracing::debug!("收到有效模型事件，已提交本地缓存索引");
+                                            }
                                             let sse_events = ctx.process_kiro_event(&event);
                                             events.extend(sse_events);
                                         }
@@ -1377,7 +1427,7 @@ fn create_sse_stream(
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
                                 .collect();
 
-                            Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval)))
+                            Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval, pending_cache_update)))
                         }
                         Some(Err(e)) => {
                             tracing::error!("读取响应流失败: {}", e);
@@ -1390,7 +1440,7 @@ fn create_sse_stream(
                                 .into_iter()
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
                                 .collect();
-                            Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval)))
+                            Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, pending_cache_update)))
                         }
                         None => {
                             // 流结束，发送最终事件
@@ -1399,7 +1449,7 @@ fn create_sse_stream(
                                 .into_iter()
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
                                 .collect();
-                            Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval)))
+                            Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, pending_cache_update)))
                         }
                     }
                 }
@@ -1407,7 +1457,7 @@ fn create_sse_stream(
                 _ = ping_interval.tick() => {
                     tracing::trace!("发送 ping 保活事件");
                     let bytes: Vec<Result<Bytes, Infallible>> = vec![Ok(create_ping_sse())];
-                    Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval)))
+                    Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval, pending_cache_update)))
                 }
             }
         },
@@ -1424,7 +1474,11 @@ async fn handle_non_stream_request(
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let api_result = match provider
-        .call_api(context.request_body, context.user_id)
+        .call_api_with_preferred_credential(
+            context.request_body,
+            context.user_id,
+            context.preferred_credential_id,
+        )
         .await
     {
         Ok(resp) => resp,
@@ -1440,7 +1494,6 @@ async fn handle_non_stream_request(
                 final_cache_read_input_tokens = resolved.cache_read_input_tokens,
                 "Resolved cache usage for non-stream request"
             );
-            tracker.update(api_result.credential_id, profile);
             Some(resolved)
         }
         _ => None,
@@ -1474,6 +1527,7 @@ async fn handle_non_stream_request(
     let mut reasoning_signature: Option<String> = None;
     let mut tool_uses: Vec<serde_json::Value> = Vec::new();
     let mut has_tool_use = false;
+    let mut has_model_event = false;
     let mut stop_reason = "end_turn".to_string();
     #[cfg(feature = "sensitive-logs")]
     let mut context_input_tokens_for_log: Option<i32> = None;
@@ -1488,6 +1542,7 @@ async fn handle_non_stream_request(
         match result {
             Ok(frame) => {
                 if let Ok(event) = Event::from_frame(frame) {
+                    has_model_event |= is_cache_commit_event(&event);
                     match event {
                         Event::AssistantResponse(resp) => {
                             text_content.push_str(&resp.content);
@@ -1619,6 +1674,21 @@ async fn handle_non_stream_request(
     // 确定 stop_reason
     if has_tool_use && stop_reason == "end_turn" {
         stop_reason = "tool_use".to_string();
+    }
+
+    if has_model_event {
+        if let (Some(tracker), Some(profile)) = (context.cache_tracker, context.cache_profile) {
+            tracker.update(api_result.credential_id, profile);
+            tracing::debug!(
+                credential_id = api_result.credential_id,
+                "收到有效模型事件，已提交本地缓存索引"
+            );
+        }
+    } else if context.cache_tracker.is_some() && context.cache_profile.is_some() {
+        tracing::warn!(
+            credential_id = api_result.credential_id,
+            "上游响应未包含有效模型事件，未更新本地缓存索引"
+        );
     }
 
     // 构建响应内容
@@ -1917,7 +1987,10 @@ mod tests {
     fn sample_messages_request() -> MessagesRequest {
         // 生成一个超过 1024 tokens 的 system message 用于测试缓存
         let long_text = "This is a test system message. ".repeat(100); // 约 600 tokens
-        let very_long_text = format!("{}{}", long_text, long_text); // 约 1200 tokens
+        let very_long_text = format!(
+            "{}{}{}{}{}{}{}{}",
+            long_text, long_text, long_text, long_text, long_text, long_text, long_text, long_text
+        ); // 约 4800 tokens，跨过 Sonnet 4.5 的 4096 最小值
 
         MessagesRequest {
             model: "claude-sonnet-4-thinking".to_string(),
@@ -1999,6 +2072,20 @@ mod tests {
 
         assert!(resolved.cache_read_input_tokens > 0);
         assert!(resolved.cache_creation_input_tokens <= provisional.cache_creation_input_tokens);
+    }
+
+    #[test]
+    fn test_cache_commit_requires_a_model_response_event() {
+        assert!(is_cache_commit_event(&Event::AssistantResponse(
+            crate::kiro::model::events::AssistantResponseEvent::default(),
+        )));
+        assert!(is_cache_commit_event(&Event::ReasoningContent(
+            crate::kiro::model::events::ReasoningContentEvent::default(),
+        )));
+        assert!(!is_cache_commit_event(&Event::InitialResponse {
+            conversation_id: "server-conversation".to_string(),
+        }));
+        assert!(!is_cache_commit_event(&Event::Unknown {}));
     }
 
     #[test]

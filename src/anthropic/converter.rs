@@ -2,7 +2,7 @@
 //!
 //! 负责将 Anthropic API 请求格式转换为 Kiro API 请求格式
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -128,6 +128,26 @@ fn normalize_json_schema(schema: serde_json::Value) -> serde_json::Value {
     }
 
     serde_json::Value::Object(obj)
+}
+
+/// Canonicalize JSON object key order before it enters the Kiro request body.
+/// `Tool.input_schema` is intentionally a HashMap for API compatibility, but
+/// serializing it directly makes equivalent schemas produce different request
+/// bytes and therefore different prompt-cache keys.
+fn canonicalize_json_for_wire(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let sorted: BTreeMap<_, _> = object
+                .into_iter()
+                .map(|(key, value)| (key, canonicalize_json_for_wire(value)))
+                .collect();
+            serde_json::Value::Object(sorted.into_iter().collect())
+        }
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(canonicalize_json_for_wire).collect())
+        }
+        scalar => scalar,
+    }
 }
 
 /// 追加到 Write 工具 description 末尾的内容
@@ -522,6 +542,7 @@ pub fn convert_request(
         req,
         messages,
         BuildHistoryContext {
+            conversation_id: &conversation_id,
             model_id: &model_id,
             compression_config,
             total_image_count,
@@ -1086,7 +1107,9 @@ fn convert_tools(
                 description
             };
 
-            let schema = normalize_json_schema(serde_json::json!(t.input_schema));
+            let schema = canonicalize_json_for_wire(normalize_json_schema(
+                serde_json::to_value(&t.input_schema).unwrap_or_default(),
+            ));
 
             KiroTool {
                 tool_specification: ToolSpecification {
@@ -1143,6 +1166,7 @@ fn has_write_or_edit_tool(req: &MessagesRequest) -> bool {
 }
 
 struct BuildHistoryContext<'a> {
+    conversation_id: &'a str,
     model_id: &'a str,
     compression_config: &'a CompressionConfig,
     total_image_count: usize,
@@ -1159,6 +1183,7 @@ fn build_history(
     ctx: BuildHistoryContext<'_>,
 ) -> Result<Vec<Message>, ConversionError> {
     let BuildHistoryContext {
+        conversation_id,
         model_id,
         compression_config,
         total_image_count,
@@ -1252,12 +1277,20 @@ fn build_history(
     // 收集并配对消息
     let mut user_buffer: Vec<&super::types::Message> = Vec::new();
     let mut assistant_buffer: Vec<&super::types::Message> = Vec::new();
+    let mut assistant_message_ordinal = 0usize;
 
     for msg in messages.iter().take(history_end_index) {
         if msg.role == "user" {
             // 先处理累积的 assistant 消息
             if !assistant_buffer.is_empty() {
-                let merged = merge_assistant_messages(&assistant_buffer, tool_name_map)?;
+                let message_id =
+                    deterministic_tool_use_message_id(conversation_id, assistant_message_ordinal);
+                assistant_message_ordinal = assistant_message_ordinal.saturating_add(1);
+                let merged = merge_assistant_messages_with_message_id(
+                    &assistant_buffer,
+                    tool_name_map,
+                    Some(&message_id),
+                )?;
                 history.push(Message::Assistant(merged));
                 assistant_buffer.clear();
             }
@@ -1282,7 +1315,13 @@ fn build_history(
 
     // 处理末尾累积的 assistant 消息
     if !assistant_buffer.is_empty() {
-        let merged = merge_assistant_messages(&assistant_buffer, tool_name_map)?;
+        let message_id =
+            deterministic_tool_use_message_id(conversation_id, assistant_message_ordinal);
+        let merged = merge_assistant_messages_with_message_id(
+            &assistant_buffer,
+            tool_name_map,
+            Some(&message_id),
+        )?;
         history.push(Message::Assistant(merged));
     }
 
@@ -1401,6 +1440,14 @@ fn merge_user_messages(
 fn convert_assistant_message(
     msg: &super::types::Message,
     tool_name_map: &mut HashMap<String, String>,
+) -> Result<HistoryAssistantMessage, ConversionError> {
+    convert_assistant_message_with_message_id(msg, tool_name_map, None)
+}
+
+fn convert_assistant_message_with_message_id(
+    msg: &super::types::Message,
+    tool_name_map: &mut HashMap<String, String>,
+    message_id: Option<&str>,
 ) -> Result<HistoryAssistantMessage, ConversionError> {
     let mut thinking_content = String::new();
     let mut text_content = String::new();
@@ -1521,9 +1568,15 @@ fn convert_assistant_message(
     let mut assistant = AssistantMessage::new(final_content);
     if !tool_uses.is_empty() {
         // kiro-cli 2.3.0 wire: every toolUse turn carries a `messageId` UUID
-        // (gar-body-3.json line 38). Plain-text turns omit it. We mint a fresh
-        // UUID — server-side it appears to be opaque/ID-only.
-        assistant.message_id = Some(Uuid::new_v4().to_string());
+        // (gar-body-3.json line 38). Plain-text turns omit it. The conversion
+        // path supplies a deterministic v5 value so retries preserve the
+        // upstream cache key; standalone helper callers retain the old opaque
+        // v4 behavior.
+        assistant.message_id = Some(
+            message_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        );
         assistant = assistant.with_tool_uses(tool_uses);
     }
 
@@ -1534,13 +1587,22 @@ fn convert_assistant_message(
 
 /// 合并多个连续的 assistant 消息为一条
 /// 用于处理网络不稳定时产生的连续 assistant 消息（Issue #79）
+#[cfg(test)]
 fn merge_assistant_messages(
     messages: &[&super::types::Message],
     tool_name_map: &mut HashMap<String, String>,
 ) -> Result<HistoryAssistantMessage, ConversionError> {
+    merge_assistant_messages_with_message_id(messages, tool_name_map, None)
+}
+
+fn merge_assistant_messages_with_message_id(
+    messages: &[&super::types::Message],
+    tool_name_map: &mut HashMap<String, String>,
+    message_id: Option<&str>,
+) -> Result<HistoryAssistantMessage, ConversionError> {
     assert!(!messages.is_empty());
     if messages.len() == 1 {
-        return convert_assistant_message(messages[0], tool_name_map);
+        return convert_assistant_message_with_message_id(messages[0], tool_name_map, message_id);
     }
 
     let mut all_tool_uses: Vec<ToolUseEntry> = Vec::new();
@@ -1565,12 +1627,21 @@ fn merge_assistant_messages(
 
     let mut assistant = AssistantMessage::new(content);
     if !all_tool_uses.is_empty() {
-        assistant.message_id = Some(Uuid::new_v4().to_string());
+        assistant.message_id = Some(
+            message_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        );
         assistant = assistant.with_tool_uses(all_tool_uses);
     }
     Ok(HistoryAssistantMessage {
         assistant_response_message: assistant,
     })
+}
+
+fn deterministic_tool_use_message_id(conversation_id: &str, assistant_ordinal: usize) -> String {
+    let seed = format!("kiro-rs/history-tool-use-message/v1/{conversation_id}/{assistant_ordinal}");
+    Uuid::new_v5(&Uuid::NAMESPACE_URL, seed.as_bytes()).to_string()
 }
 
 #[cfg(test)]
@@ -2500,6 +2571,104 @@ mod tests {
         );
         // `type` IS still backfilled — it's a real MCP-anomaly target (TC-07).
         assert_eq!(tool.tool_specification.input_schema.json["type"], "object");
+    }
+
+    #[test]
+    fn test_convert_request_wire_is_stable_for_tool_history_and_schema_maps() {
+        use super::super::types::{Message as AnthropicMessage, Metadata, Tool as AnthropicTool};
+
+        let request_with_schema = |reverse_insert_order: bool| {
+            let mut input_schema = HashMap::new();
+            let entries = [
+                ("type", serde_json::json!("object")),
+                ("required", serde_json::json!(["path"])),
+                (
+                    "properties",
+                    serde_json::json!({
+                        "path": {"type": "string"},
+                        "encoding": {"type": "string"}
+                    }),
+                ),
+            ];
+            if reverse_insert_order {
+                for (key, value) in entries.into_iter().rev() {
+                    input_schema.insert(key.to_string(), value);
+                }
+            } else {
+                for (key, value) in entries {
+                    input_schema.insert(key.to_string(), value);
+                }
+            }
+
+            MessagesRequest {
+                model: "claude-sonnet-4".to_string(),
+                max_tokens: 1024,
+                messages: vec![
+                    AnthropicMessage {
+                        role: "user".to_string(),
+                        content: serde_json::json!("Read the configuration"),
+                    },
+                    AnthropicMessage {
+                        role: "assistant".to_string(),
+                        content: serde_json::json!([
+                            {"type": "tool_use", "id": "toolu_read", "name": "read_file", "input": {"path": "/tmp/config"}}
+                        ]),
+                    },
+                    AnthropicMessage {
+                        role: "user".to_string(),
+                        content: serde_json::json!([
+                            {"type": "tool_result", "tool_use_id": "toolu_read", "content": "enabled=true"}
+                        ]),
+                    },
+                ],
+                stream: false,
+                system: None,
+                tools: Some(vec![AnthropicTool {
+                    tool_type: None,
+                    name: "read_file".to_string(),
+                    description: "Read a file".to_string(),
+                    input_schema,
+                    max_uses: None,
+                    cache_control: None,
+                }]),
+                tool_choice: None,
+                thinking: None,
+                output_config: None,
+                metadata: Some(Metadata {
+                    user_id: Some(
+                        "user_a_account__session_11111111-2222-3333-4444-555555555555".to_string(),
+                    ),
+                }),
+            }
+        };
+
+        let config = CompressionConfig::default();
+        let first = convert_request(&request_with_schema(false), &config).unwrap();
+        let first_wire = serde_json::to_vec(&first.conversation_state).unwrap();
+        for reverse_insert_order in [false, true, false, true] {
+            let converted =
+                convert_request(&request_with_schema(reverse_insert_order), &config).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&converted.conversation_state).unwrap(),
+                first_wire
+            );
+        }
+
+        let tool_use_message_id = first
+            .conversation_state
+            .history
+            .iter()
+            .find_map(|message| match message {
+                Message::Assistant(assistant) => {
+                    assistant.assistant_response_message.message_id.as_deref()
+                }
+                Message::User(_) => None,
+            })
+            .expect("historical tool use must have a message ID");
+        assert_eq!(
+            tool_use_message_id,
+            deterministic_tool_use_message_id("11111111-2222-3333-4444-555555555555", 0)
+        );
     }
 
     #[test]

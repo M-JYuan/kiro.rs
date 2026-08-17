@@ -1168,6 +1168,19 @@ impl MultiTokenManager {
         &self,
         exclude_ids: &[u64],
     ) -> anyhow::Result<CallContext> {
+        self.acquire_context_excluding_with_preferred(exclude_ids, None)
+            .await
+    }
+
+    /// Same as `acquire_context_excluding`, with an optional soft preference for
+    /// a credential that has a reusable prompt-cache prefix. The preference is
+    /// considered only after the existing enabled, priority, runtime-only, and
+    /// retry-exclusion filters have produced an eligible candidate set.
+    pub async fn acquire_context_excluding_with_preferred(
+        &self,
+        exclude_ids: &[u64],
+        preferred_credential_id: Option<u64>,
+    ) -> anyhow::Result<CallContext> {
         // 检查是否需要自动恢复
         self.check_and_recover();
 
@@ -1354,9 +1367,18 @@ impl MultiTokenManager {
                 })
                 .map(|(id, _, _)| *id)
                 .collect();
-            let id = self
-                .select_best_candidate_id(&candidate_ids)
-                .ok_or_else(|| anyhow::anyhow!("没有可用凭据"))?;
+            let id = if let Some(preferred_id) =
+                preferred_credential_id.filter(|preferred_id| candidate_ids.contains(preferred_id))
+            {
+                tracing::debug!(
+                    credential_id = preferred_id,
+                    "在安全候选集合中优先选择拥有缓存前缀的凭据"
+                );
+                preferred_id
+            } else {
+                self.select_best_candidate_id(&candidate_ids)
+                    .ok_or_else(|| anyhow::anyhow!("没有可用凭据"))?
+            };
 
             // 冷却/速率限制：把“临时不可用”的凭据视为本轮不可选，从而自然分流到其他凭据。
             if let Some((reason, remaining)) = self.cooldown_manager.check_cooldown(id) {
@@ -1431,10 +1453,27 @@ impl MultiTokenManager {
         user_id: Option<&str>,
         exclude_ids: &[u64],
     ) -> anyhow::Result<CallContext> {
+        self.acquire_context_for_user_excluding_with_preferred(user_id, exclude_ids, None)
+            .await
+    }
+
+    /// Same as `acquire_context_for_user_excluding`, optionally preferring a
+    /// credential with a reusable cache prefix after an established user
+    /// affinity binding has had the first chance to serve the request.
+    pub async fn acquire_context_for_user_excluding_with_preferred(
+        &self,
+        user_id: Option<&str>,
+        exclude_ids: &[u64],
+        preferred_credential_id: Option<u64>,
+    ) -> anyhow::Result<CallContext> {
         // 无 user_id 时走默认逻辑
         let user_id = match user_id {
             Some(id) if !id.is_empty() => id,
-            _ => return self.acquire_context_excluding(exclude_ids).await,
+            _ => {
+                return self
+                    .acquire_context_excluding_with_preferred(exclude_ids, preferred_credential_id)
+                    .await;
+            }
         };
 
         // 默认保持用户绑定（用于连续对话）。当绑定凭据“临时不可用”（速率限制/短冷却）时，
@@ -1522,7 +1561,9 @@ impl MultiTokenManager {
             }
         }
 
-        let ctx = self.acquire_context_excluding(exclude_ids).await?;
+        let ctx = self
+            .acquire_context_excluding_with_preferred(exclude_ids, preferred_credential_id)
+            .await?;
         if !keep_affinity_binding {
             self.affinity.set(user_id, ctx.id);
         }
@@ -3405,6 +3446,111 @@ mod tests {
 
         let ctx = manager.acquire_context().await.unwrap();
         assert_eq!(ctx.id, 2);
+    }
+
+    #[tokio::test]
+    async fn test_acquire_context_prefers_cache_credential_inside_eligible_pool() {
+        let config = Config::default();
+        let mut cred1 = KiroCredentials::default();
+        cred1.access_token = Some("t1".to_string());
+        cred1.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+        cred1.priority = 0;
+        let mut cred2 = KiroCredentials::default();
+        cred2.access_token = Some("t2".to_string());
+        cred2.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+        cred2.priority = 0;
+
+        let manager =
+            MultiTokenManager::new(config, vec![cred1, cred2], None, None, false).unwrap();
+        // Without the cache preference, #2 would win this balance tie-breaker.
+        manager.update_balance_cache(1, 100.0);
+        manager.update_balance_cache(2, 200.0);
+
+        let ctx = manager
+            .acquire_context_excluding_with_preferred(&[], Some(1))
+            .await
+            .unwrap();
+        assert_eq!(ctx.id, 1);
+    }
+
+    #[tokio::test]
+    async fn test_cache_preference_never_overrides_priority_or_retry_exclusion() {
+        let config = Config::default();
+        let mut high_priority = KiroCredentials::default();
+        high_priority.access_token = Some("t1".to_string());
+        high_priority.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+        high_priority.priority = 0;
+        let mut cached_but_lower_priority = KiroCredentials::default();
+        cached_but_lower_priority.access_token = Some("t2".to_string());
+        cached_but_lower_priority.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+        cached_but_lower_priority.priority = 1;
+
+        let manager = MultiTokenManager::new(
+            config,
+            vec![high_priority, cached_but_lower_priority],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let priority_ctx = manager
+            .acquire_context_excluding_with_preferred(&[], Some(2))
+            .await
+            .unwrap();
+        assert_eq!(priority_ctx.id, 1);
+
+        let excluded_ctx = manager
+            .acquire_context_excluding_with_preferred(&[1], Some(1))
+            .await
+            .unwrap();
+        assert_eq!(excluded_ctx.id, 2);
+    }
+
+    #[tokio::test]
+    async fn test_cache_preference_falls_back_when_preferred_credential_is_cooling() {
+        let config = Config::default();
+        let mut cred1 = KiroCredentials::default();
+        cred1.access_token = Some("t1".to_string());
+        cred1.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+        let mut cred2 = KiroCredentials::default();
+        cred2.access_token = Some("t2".to_string());
+        cred2.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+
+        let manager =
+            MultiTokenManager::new(config, vec![cred1, cred2], None, None, false).unwrap();
+        manager.set_credential_cooldown_with_duration(
+            1,
+            CooldownReason::RateLimitExceeded,
+            Some(std::time::Duration::from_secs(1)),
+        );
+
+        let ctx = manager
+            .acquire_context_excluding_with_preferred(&[], Some(1))
+            .await
+            .unwrap();
+        assert_eq!(ctx.id, 2);
+    }
+
+    #[tokio::test]
+    async fn test_cache_preference_does_not_override_existing_user_affinity() {
+        let config = Config::default();
+        let mut cred1 = KiroCredentials::default();
+        cred1.access_token = Some("t1".to_string());
+        cred1.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+        let mut cred2 = KiroCredentials::default();
+        cred2.access_token = Some("t2".to_string());
+        cred2.expires_at = Some((Utc::now() + Duration::hours(1)).to_rfc3339());
+
+        let manager =
+            MultiTokenManager::new(config, vec![cred1, cred2], None, None, false).unwrap();
+        manager.affinity.set("session-a", 1);
+
+        let ctx = manager
+            .acquire_context_for_user_excluding_with_preferred(Some("session-a"), &[], Some(2))
+            .await
+            .unwrap();
+        assert_eq!(ctx.id, 1);
     }
 
     #[tokio::test]

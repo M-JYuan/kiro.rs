@@ -5,7 +5,9 @@
  * 用法：
  *   node tools/test_prompt_cache_usage.mjs \
  *     --base-url http://127.0.0.1:8990 \
- *     --api-key sk-cz
+ *     --api-key sk-cz \
+ *     --require-credit-usage true \
+ *     --min-credit-savings 0.6
  */
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8990';
@@ -20,6 +22,9 @@ function parseArgs(argv) {
     model: DEFAULT_MODEL,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     stream: false,
+    creditProbe: true,
+    requireCreditUsage: false,
+    minCreditSavings: null,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -41,6 +46,19 @@ function parseArgs(argv) {
     } else if (key === '--stream' && value) {
       args.stream = value === 'true' || value === '1';
       i += 1;
+    } else if (key === '--credit-probe' && value) {
+      args.creditProbe = value === 'true' || value === '1';
+      i += 1;
+    } else if (key === '--require-credit-usage' && value) {
+      args.requireCreditUsage = value === 'true' || value === '1';
+      i += 1;
+    } else if (key === '--min-credit-savings' && value) {
+      const minCreditSavings = Number(value);
+      if (!Number.isFinite(minCreditSavings) || minCreditSavings < 0 || minCreditSavings > 1) {
+        throw new Error('--min-credit-savings 必须在 0 到 1 之间');
+      }
+      args.minCreditSavings = minCreditSavings;
+      i += 1;
     }
   }
 
@@ -48,7 +66,8 @@ function parseArgs(argv) {
 }
 
 function buildSystemText() {
-  return "You are Claude Code, Anthropic's official CLI for Claude. " + 'cacheable prompt chunk '.repeat(256);
+  // Sonnet/Haiku 4.5 and Opus 4.x require at least 4096 cacheable input tokens.
+  return "You are Claude Code, Anthropic's official CLI for Claude. " + 'cacheable prompt chunk '.repeat(1536);
 }
 
 function buildTurnPayloads(model, stream) {
@@ -93,6 +112,26 @@ function buildTurnPayloads(model, stream) {
       ],
     },
   ];
+}
+
+function buildCreditProbePayload(model, stream) {
+  // The nonce is inside the cache-controlled block, so the first probe cannot
+  // reuse a prior benchmark run's cache entry. Its immediate duplicate is the
+  // corresponding warm request with identical upstream request bytes.
+  const nonce = `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  return {
+    model,
+    stream,
+    max_tokens: 64,
+    system: [{
+      type: 'text',
+      cache_control: { type: 'ephemeral' },
+      text: `${buildSystemText()}\nCredit cache probe nonce: ${nonce}`,
+    }],
+    messages: [
+      { role: 'user', content: '请只回复 ok' },
+    ],
+  };
 }
 
 function buildHeaders(apiKey) {
@@ -237,11 +276,13 @@ function printTurnResult(result) {
   const output = Number(usage.output_tokens || 0);
   const creation = Number(usage.cache_creation_input_tokens || 0);
   const read = Number(usage.cache_read_input_tokens || 0);
+  const creditUsage = Number(usage.credit_usage);
 
   console.log(
     JSON.stringify(
       {
         turn: result.turn,
+        credit_probe: result.credit_probe || null,
         stream: result.stream,
         status: result.statusCode,
         usage_start: result.usageStart,
@@ -254,6 +295,7 @@ function printTurnResult(result) {
           output_tokens: output,
           cache_creation: creation,
           cache_read: read,
+          credit_usage: Number.isFinite(creditUsage) ? creditUsage : null,
         },
         text: result.responseText,
       },
@@ -263,7 +305,7 @@ function printTurnResult(result) {
   );
 }
 
-function summarize(results) {
+function summarize(results, args) {
   console.log('\n=== Summary ===');
 
   if (results.length < 3) {
@@ -271,7 +313,7 @@ function summarize(results) {
     return 1;
   }
 
-  const [u1, u2, u3] = results.map((r) => r.usage || {});
+  const [u1, u2, u3, coldProbeUsage, warmProbeUsage] = results.map((r) => r.usage || {});
 
   const c1 = Number(u1.cache_creation_input_tokens || 0);
   const r1 = Number(u1.cache_read_input_tokens || 0);
@@ -287,6 +329,8 @@ function summarize(results) {
   const r3 = Number(u3.cache_read_input_tokens || 0);
   const i3 = Number(u3.input_tokens || 0);
   const o3 = Number(u3.output_tokens || 0);
+  const coldProbeCredit = Number(coldProbeUsage?.credit_usage);
+  const warmProbeCredit = Number(warmProbeUsage?.credit_usage);
 
   const checks = [
     [c1 > 0, `turn1 creation > 0: ${c1}`],
@@ -295,6 +339,24 @@ function summarize(results) {
     [r3 > r2, `turn3 read > turn2 read: ${r3} > ${r2}`],
     [i2 >= 0 && i3 >= 0, `billed input non-negative: turn2=${i2}, turn3=${i3}`],
   ];
+
+  const hasCreditPair = Number.isFinite(coldProbeCredit) && Number.isFinite(warmProbeCredit);
+  if (hasCreditPair) {
+    const creditSavings = 1 - warmProbeCredit / coldProbeCredit;
+    console.log(`actual credit usage: cold=${coldProbeCredit}, warm=${warmProbeCredit}, savings=${(creditSavings * 100).toFixed(2)}%`);
+    if (args.minCreditSavings !== null) {
+      checks.push([
+        creditSavings >= args.minCreditSavings,
+        `actual credit savings >= ${args.minCreditSavings * 100}%: ${(creditSavings * 100).toFixed(2)}%`,
+      ]);
+    }
+  } else {
+    const message = 'credit_usage unavailable; cache_* fields are local diagnostics, not proof of upstream savings';
+    console.log(message);
+    if (args.requireCreditUsage) {
+      checks.push([false, message]);
+    }
+  }
 
   for (const [ok, message] of checks) {
     console.log(`[${ok ? 'PASS' : 'FAIL'}] ${message}`);
@@ -311,6 +373,9 @@ function summarize(results) {
   console.log(`delta output turn3-turn2=${o3 - o2}`);
   console.log(`delta read turn2-turn1=${r2 - r1}`);
   console.log(`delta read turn3-turn2=${r3 - r2}`);
+  if (hasCreditPair) {
+    console.log(`credit warm/cold ratio (turn5/turn4)=${(warmProbeCredit / coldProbeCredit).toFixed(4)}`);
+  }
 
   const wobble = Math.abs(c1 - r2);
   console.log(`system cache wobble |turn1 creation - turn2 read| = ${wobble}`);
@@ -342,7 +407,29 @@ async function main() {
     }
   }
 
-  process.exit(summarize(results));
+  if (args.creditProbe && results.length === payloads.length) {
+    const probePayload = buildCreditProbePayload(args.model, args.stream);
+    for (const phase of ['cold', 'warm']) {
+      try {
+        const result = await trySendWithFallback(
+          args.baseUrl,
+          args.apiKey,
+          probePayload,
+          args.timeoutMs,
+        );
+        result.turn = results.length + 1;
+        result.stream = args.stream;
+        result.credit_probe = phase;
+        results.push(result);
+        printTurnResult(result);
+      } catch (error) {
+        console.error(`[ERROR] credit ${phase} probe 请求失败: ${error.message}`);
+        break;
+      }
+    }
+  }
+
+  process.exit(summarize(results, args));
 }
 
 main();
